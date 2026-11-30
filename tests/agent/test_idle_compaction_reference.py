@@ -122,8 +122,8 @@ def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_ro
     from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX, _HandoffScan
     from agent.turn_context_compaction import CompactionOutcome, _idle_compaction
     from gateway.run import _build_gateway_agent_history
-    from persistence.conversation.messages import NewMessage
-    from tests.fixtures.storage_read import transcript_rows
+    from persistence.conversation.messages import ConversationRequest, NewMessage
+    from tests.fixtures.storage_read import conversation
     from tests.fixtures.storage_seed import seed_messages
 
     now = time.time()
@@ -138,7 +138,7 @@ def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_ro
     summary = compressor._assemble_compressed(history, head_rows, 10, _HandoffScan([], set(), 10, None, None),
                                               f"{SUMMARY_PREFIX}\nEarlier work.")
     db.messages.compact(sid, [NewMessage.from_live(row) for row in summary])
-    replay, _ = _build_gateway_agent_history(transcript_rows(db, sid))
+    replay, _ = _build_gateway_agent_history(conversation(db, sid, ConversationRequest(repair_alternation=True)))
     carrier, = [row for row in replay if row.get("_compressed_summary")]
     assert carrier["role"] == ("assistant" if head_rows else "user")
 
