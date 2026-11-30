@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.context_engine import automatic_compaction_status_message
+from agent.message_metadata import compaction_time
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_skipped_due_to_lock, conversation_history_after_compression,
@@ -145,7 +146,7 @@ def run_turn_start_compaction(
 
 
 def idle_reference_timestamp(messages: list[Any], current_turn_user_idx: Optional[int]) -> Optional[float]:
-    """Newest ``timestamp`` among the transcript rows that precede this turn's user message.
+    """Newest message or summary creation time among transcript rows preceding the current turn.
 
     This is the idle reference for idle compaction (#79357). The in-memory ``_last_activity_ts``
     cannot serve: every turn entry re-stamps it before the idle check runs (the durable turn
@@ -159,6 +160,8 @@ def idle_reference_timestamp(messages: list[Any], current_turn_user_idx: Optiona
     for msg in messages[:end]:
         if not isinstance(msg, dict):
             continue
+        if (stamp := compaction_time(msg)) is not None and (newest is None or stamp > newest):
+            newest = stamp
         ts = msg.get("timestamp")
         if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
             continue

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from sys import float_info
 from time import time as wall_time
 from typing import Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
 from session_rules.turns import (
+    COMPRESSED_SUMMARY_HAS_USER_TURN_KEY, COMPRESSED_SUMMARY_METADATA_KEY,
     _display_metadata_str, index_tool_call_uids, message_uid_or_none, mint_uid, resolve_tool_call_uid,
     withheld_prompt_text,
 )
@@ -64,6 +66,22 @@ def _set_display_metadata_key(message: MutableMapping[str, Any], key: str, value
     """Set *key* in *message*'s ``display_metadata`` as a new dict (a non-dict value starts empty)."""
     metadata = message.get("display_metadata")
     message["display_metadata"] = {**(metadata if isinstance(metadata, dict) else {}), key: value}
+
+
+COMPACTION_TIME = "compacted_at"
+
+
+def mark_summary_carrier(message: MutableMapping[str, Any], has_user_turn: bool) -> None:
+    """Mark the new summary and keep its creation time distinct from a carried user's original timestamp."""
+    message[COMPRESSED_SUMMARY_METADATA_KEY] = True
+    message[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = bool(has_user_turn)
+    _set_display_metadata_key(message, COMPACTION_TIME, wall_time())
+
+
+def compaction_time(message: Mapping[str, Any]) -> Optional[float]:
+    metadata = message.get("display_metadata")
+    stamp = metadata.get(COMPACTION_TIME) if message.get(COMPRESSED_SUMMARY_METADATA_KEY) and isinstance(metadata, dict) else None
+    return float(stamp) if type(stamp) in (float, int) and 0 < stamp <= float_info.max else None
 
 
 def data_use_requirement(messages: Any) -> frozenset[str]:
@@ -232,6 +250,8 @@ def scaffolding_replay_fields(msg: Mapping[str, Any]) -> dict:
     fields: dict = {"_compressed_summary": True} if msg.get("_compressed_summary") else {}
     if isinstance(metadata, dict) and metadata.get(INFLIGHT_TASK_RESTATEMENT):
         fields["display_metadata"] = {INFLIGHT_TASK_RESTATEMENT: True}
+    if (stamp := compaction_time(msg)) is not None:
+        fields.setdefault("display_metadata", {})[COMPACTION_TIME] = stamp
     return fields
 
 

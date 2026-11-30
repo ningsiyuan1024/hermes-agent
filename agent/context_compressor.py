@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.image_eviction_policy import images_all_within_many_image_limit, latched_retire_count, outbound_image_retire_count, outbound_retired_image_ids
+from agent.message_metadata import mark_summary_carrier
 from agent.compression_marker import (
     ELISION_MARKER_MAX_LEN,
     _elision_marker,
@@ -4912,7 +4913,7 @@ Write only the summary body. Do not include any preamble or prefix."""
                 _MERGED_PRIOR_CONTEXT_HEADER + "\n", prepend=True,
             )
         # Frontends use this to detect a summary-prefixed message.
-        msg[COMPRESSED_SUMMARY_METADATA_KEY], msg[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = True, bool(self._summary_has_user_turn)
+        mark_summary_carrier(msg, self._summary_has_user_turn)
         # Rewritten content: drop the stale api_content sidecar so replay can't resend pre-merge bytes.
         drop_stale_api_content(msg)
 
@@ -5104,11 +5105,9 @@ Write only the summary body. Do not include any preamble or prefix."""
         if not merge_into_tail:
             # End marker stops weak models treating the quoted summary as fresh input (#11475) or
             # regurgitating it (#33256).
-            compressed.append({
-                "role": summary_role, "content": summary + "\n\n" + _SUMMARY_END_MARKER,
-                COMPRESSED_SUMMARY_METADATA_KEY: True,
-                COMPRESSED_SUMMARY_HAS_USER_TURN_KEY: bool(self._summary_has_user_turn),
-            })
+            carrier = {"role": summary_role, "content": summary + "\n\n" + _SUMMARY_END_MARKER}
+            mark_summary_carrier(carrier, self._summary_has_user_turn)
+            compressed.append(carrier)
         # Default carrier is tail[0]: an exempt row absorbs the summary invisibly. The forced repair
         # path needs a non-empty role=user row, so it targets the template-visible row.
         merge_target_idx = first_tail_visible_idx if force_user_leading and first_tail_visible_idx is not None else 0

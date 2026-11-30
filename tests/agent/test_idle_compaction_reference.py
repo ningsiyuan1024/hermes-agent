@@ -18,6 +18,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
 from agent.turn_context_compaction import idle_reference_timestamp
 from tests.agent.test_idle_compaction_lock_and_guards import _prep_idle_agent, _run_prologue
 from tests.fixtures.storage_seed import seed_session
@@ -57,6 +59,11 @@ class TestIdleReferenceTimestamp:
         msgs = [{"role": "user", "timestamp": 1.0}, {"role": "assistant", "timestamp": 2.0}]
         assert idle_reference_timestamp(msgs, None) == 2.0
         assert idle_reference_timestamp(msgs, -1) == 2.0
+
+    def test_invalid_or_unmarked_summary_time_does_not_extend_the_idle_window(self):
+        rows = [{"role": "user", "timestamp": 100, "display_metadata": {"compacted_at": 500}},
+                {"role": "assistant", "_compressed_summary": True, "display_metadata": {"compacted_at": float("inf")}}]
+        assert idle_reference_timestamp(rows, None) == 100
 
 
 def _fresh(tmp_path: Path, sid: str, *, idle_after: int = 300):
@@ -105,3 +112,30 @@ def test_untimestamped_transcript_falls_back_to_the_activity_clock(tmp_path: Pat
     _run_prologue(agent, [{"role": "user", "content": f"m{i}"} for i in range(20)])
 
     agent.context_compressor.compress.assert_called_once()
+
+@pytest.mark.parametrize("head_rows", [0, 1], ids=["merged-user", "standalone-assistant"])
+@pytest.mark.parametrize("minutes_after_summary", [28, 70])
+def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_rows, minutes_after_summary):
+    from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX, _HandoffScan
+    from gateway.run import _build_gateway_agent_history
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages
+
+    now = time.time()
+    history = _timed_history(now - 3 * 3600)
+    agent = _fresh(tmp_path, "IDLE_HANDOFF", idle_after=3600)
+    db = agent.persistence
+    seed_messages(db, agent.session_id, *history)
+    monkeypatch.setattr("agent.message_metadata.wall_time", lambda: now - minutes_after_summary * 60)
+    compressor = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
+    summary = compressor._assemble_compressed(history, head_rows, 10, _HandoffScan([], set(), 10, None, None),
+                                              f"{SUMMARY_PREFIX}\nEarlier work.")
+    db.messages.compact(agent.session_id, [NewMessage.from_live(row) for row in summary])
+    replay, _ = _build_gateway_agent_history(transcript_rows(db, agent.session_id))
+    carrier, = [row for row in replay if row.get("_compressed_summary")]
+    assert carrier["role"] == ("assistant" if head_rows else "user")
+
+    # The fresh turn has no in-memory baseline and enough tokens to qualify after a new idle interval.
+    _run_prologue(agent, replay, rough_tokens=42_310)
+    assert agent.context_compressor.compress.call_count == int(minutes_after_summary >= 60)
