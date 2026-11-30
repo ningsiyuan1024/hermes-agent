@@ -113,6 +113,7 @@ def test_untimestamped_transcript_falls_back_to_the_activity_clock(tmp_path: Pat
 
     agent.context_compressor.compress.assert_called_once()
 
+
 @pytest.mark.parametrize("head_rows", [0, 1], ids=["merged-user", "standalone-assistant"])
 @pytest.mark.parametrize("minutes_after_summary", [28, 70])
 def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_rows, minutes_after_summary):
@@ -124,15 +125,18 @@ def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_ro
 
     now = time.time()
     history = _timed_history(now - 3 * 3600)
-    agent = _fresh(tmp_path, "IDLE_HANDOFF", idle_after=3600)
-    db = agent.persistence
-    seed_messages(db, agent.session_id, *history)
+    sid = "IDLE_HANDOFF"
+    db = storage_handle(tmp_path)
+    seed_session(db, sid, "telegram")
+    seed_messages(db, sid, *history)
     monkeypatch.setattr("agent.message_metadata.wall_time", lambda: now - minutes_after_summary * 60)
     compressor = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
     summary = compressor._assemble_compressed(history, head_rows, 10, _HandoffScan([], set(), 10, None, None),
                                               f"{SUMMARY_PREFIX}\nEarlier work.")
-    db.messages.compact(agent.session_id, [NewMessage.from_live(row) for row in summary])
-    replay, _ = _build_gateway_agent_history(transcript_rows(db, agent.session_id))
+    db.messages.compact(sid, [NewMessage.from_live(row) for row in summary])
+    agent = _prep_idle_agent(db, sid, idle_after=3600)
+    agent.context_compressor.emit_automatic_compaction_status = False
+    replay, _ = _build_gateway_agent_history(transcript_rows(db, sid))
     carrier, = [row for row in replay if row.get("_compressed_summary")]
     assert carrier["role"] == ("assistant" if head_rows else "user")
 
