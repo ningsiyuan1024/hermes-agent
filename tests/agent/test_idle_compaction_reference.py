@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -118,6 +120,7 @@ def test_untimestamped_transcript_falls_back_to_the_activity_clock(tmp_path: Pat
 @pytest.mark.parametrize("minutes_after_summary", [28, 70])
 def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_rows, minutes_after_summary):
     from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX, _HandoffScan
+    from agent.turn_context_compaction import CompactionOutcome, _idle_compaction
     from gateway.run import _build_gateway_agent_history
     from persistence.conversation.messages import NewMessage
     from tests.fixtures.storage_read import transcript_rows
@@ -130,16 +133,22 @@ def test_idle_after_replaying_a_compacted_session(tmp_path, monkeypatch, head_ro
     seed_session(db, sid, "telegram")
     seed_messages(db, sid, *history)
     monkeypatch.setattr("agent.message_metadata.wall_time", lambda: now - minutes_after_summary * 60)
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *args, **kwargs: 100_000)
     compressor = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
     summary = compressor._assemble_compressed(history, head_rows, 10, _HandoffScan([], set(), 10, None, None),
                                               f"{SUMMARY_PREFIX}\nEarlier work.")
     db.messages.compact(sid, [NewMessage.from_live(row) for row in summary])
-    agent = _prep_idle_agent(db, sid, idle_after=3600)
-    agent.context_compressor.emit_automatic_compaction_status = False
     replay, _ = _build_gateway_agent_history(transcript_rows(db, sid))
     carrier, = [row for row in replay if row.get("_compressed_summary")]
     assert carrier["role"] == ("assistant" if head_rows else "user")
 
     # The fresh turn has no in-memory baseline and enough tokens to qualify after a new idle interval.
-    _run_prologue(agent, replay, rough_tokens=42_310)
-    assert agent.context_compressor.compress.call_count == int(minutes_after_summary >= 60)
+    fresh = ContextCompressor(model="test", quiet_mode=True, config_context_length=100_000)
+    fresh.threshold_tokens, fresh.summary_target_ratio = 100_000, 0.2
+    messages = [*replay, {"role": "user", "content": "hello again", "timestamp": now}]
+    summarize = Mock(return_value=(messages, None))
+    agent = SimpleNamespace(session_id=sid, model="test", context_compressor=fresh, compression_enabled=True,
+                            compression_idle_compact_after_seconds=3600, _emit_status=Mock(), _compress_context=summarize)
+    monkeypatch.setattr("agent.turn_context._preflight_request_tokens", lambda *args: 42_310)
+    _idle_compaction(agent, CompactionOutcome(messages, None, replay, len(replay)), None, "hello again", sid)
+    assert summarize.call_count == int(minutes_after_summary >= 60)
